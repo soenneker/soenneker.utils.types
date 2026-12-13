@@ -14,8 +14,15 @@ public class TypesUtilTests : HostedUnitTest
     }
 
     [Test]
-    public void Default()
+    public void Scanning_and_cached_lookups_return_the_same_type()
     {
-
+        const string solution = "Soenneker.Utils.Types";
+        var util = new TypesUtil();
+        var assemblies = util.GetSolutionAssembliesCached(solution);
+        assemblies.Clear();
+        if (util.GetTypeByNameCached("typesutil", solution) != typeof(TypesUtil) ||
+            TypesUtil.GetTypeByName("TypesUtil", solution) != typeof(TypesUtil) ||
+            util.GetSolutionAssembliesCached(solution).Count == 0)
+            throw new System.InvalidOperationException("Assembly cache or type lookup failed.");
     }
 }

@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
+using System.Linq;
 using Soenneker.Extensions.String;
 
 namespace Soenneker.Utils.Types;
@@ -17,7 +18,8 @@ public sealed class TypesUtil : ITypesUtil
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(solutionName);
         ArgumentNullException.ThrowIfNull(types);
-        var index = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
+        types.TryGetNonEnumeratedCount(out int capacity);
+        var index = new Dictionary<string, Type>(capacity, StringComparer.OrdinalIgnoreCase);
         foreach (Type type in types)
         {
             ArgumentNullException.ThrowIfNull(type);
@@ -57,12 +59,7 @@ public sealed class TypesUtil : ITypesUtil
 
         Dictionary<string, Type> index = _solutionTypeIndexCache.GetOrAdd(
             solutionName,
-            static (sn, state) =>
-            {
-                var self = (TypesUtil)state!;
-                Assembly[] solutionAssemblies = self.GetSolutionAssembliesCachedArray(sn);
-                return BuildTypeIndex(solutionAssemblies);
-            },
+            static (sn, self) => BuildTypeIndex(self.GetSolutionAssembliesCachedArray(sn)),
             this);
 
         if (index.TryGetValue(className, out Type? type))
@@ -152,8 +149,16 @@ public sealed class TypesUtil : ITypesUtil
 
         return _assembliesCache.GetOrAdd(solutionName, static sn =>
         {
-            List<Assembly> list = GetSolutionAssemblies(sn);
-            return list.Count == 0 ? Array.Empty<Assembly>() : list.ToArray();
+            // Compact the private snapshot in place, preserving the assembly order.
+            Assembly[] snapshot = AppDomain.CurrentDomain.GetAssemblies();
+            int count = 0;
+            foreach (Assembly assembly in snapshot)
+            {
+                if (assembly.FullName?.StartsWith(sn, StringComparison.Ordinal) == true)
+                    snapshot[count++] = assembly;
+            }
+
+            return count == 0 ? Array.Empty<Assembly>() : count == snapshot.Length ? snapshot : snapshot[..count];
         });
     }
 
@@ -162,9 +167,9 @@ public sealed class TypesUtil : ITypesUtil
     {
         for (var i = 0; i < assemblies.Count; i++)
         {
-            foreach (Type type in GetTypesSafely(assemblies[i]))
+            foreach (Type? type in GetTypesSafely(assemblies[i]))
             {
-                if (string.Equals(type.Name, className, _ordIgnore))
+                if (type is not null && string.Equals(type.Name, className, _ordIgnore))
                     return type;
             }
         }
@@ -175,30 +180,25 @@ public sealed class TypesUtil : ITypesUtil
     [RequiresUnreferencedCode("Assembly scanning cannot discover types removed by trimming. Use RegisterTypes and GetRegisteredTypeByName in trimmed applications.")]
     private static Dictionary<string, Type> BuildTypeIndex(Assembly[] assemblies)
     {
-        var index = new Dictionary<string, Type>(assemblies.Length == 0 ? 0 : 2048, StringComparer.OrdinalIgnoreCase);
+        var index = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
 
         for (var i = 0; i < assemblies.Length; i++)
         {
-            foreach (Type type in GetTypesSafely(assemblies[i]))
+            Type?[] types = GetTypesSafely(assemblies[i]);
+            if (index.Count == 0)
+                index.EnsureCapacity(types.Length);
+            foreach (Type? type in types)
             {
-                index.TryAdd(type.Name, type);
+                if (type is not null)
+                    index.TryAdd(type.Name, type);
             }
         }
 
         return index;
     }
 
-    /// <summary>
-    /// Safely retrieves all loadable types from an assembly.
-    /// </summary>
-    /// <param name="assembly">The assembly to inspect.</param>
-    /// <returns>All successfully loaded <see cref="Type"/> instances.</returns>
-    /// <remarks>
-    /// Handles <see cref="ReflectionTypeLoadException"/> by returning only non-null types.
-    /// Avoids LINQ to minimize allocations.
-    /// </remarks>
     [RequiresUnreferencedCode("Assembly scanning cannot discover types removed by trimming. Use RegisterTypes and GetRegisteredTypeByName in trimmed applications.")]
-    private static IEnumerable<Type> GetTypesSafely(Assembly assembly)
+    private static Type?[] GetTypesSafely(Assembly assembly)
     {
         try
         {
@@ -206,19 +206,8 @@ public sealed class TypesUtil : ITypesUtil
         }
         catch (ReflectionTypeLoadException ex)
         {
-            Type?[]? types = ex.Types;
-            if (types is null || types.Length == 0)
-                return Array.Empty<Type>();
-
-            var list = new List<Type>(types.Length);
-            for (var i = 0; i < types.Length; i++)
-            {
-                Type? type = types[i];
-                if (type != null)
-                    list.Add(type);
-            }
-
-            return list;
+            // Failed type loads leave null slots. Skip them in the caller's existing loop.
+            return ex.Types;
         }
     }
 }
