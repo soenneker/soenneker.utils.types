@@ -6,13 +6,15 @@ using System.Diagnostics.Contracts;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using Soenneker.Extensions.String;
 
 namespace Soenneker.Utils.Types;
 
 public sealed class TypesUtil : ITypesUtil
 {
-    private readonly ConcurrentDictionary<string, Dictionary<string, Type>> _registeredTypes = new(StringComparer.Ordinal);
+    private ConcurrentDictionary<string, Dictionary<string, Type>>? _registeredTypes;
 
     public void RegisterTypes(string solutionName, IEnumerable<Type> types)
     {
@@ -42,23 +44,26 @@ public sealed class TypesUtil : ITypesUtil
                 Add(type);
         }
 
-        _registeredTypes[solutionName] = index;
+        GetCache(ref _registeredTypes)[solutionName] = index;
     }
 
     public Type? GetRegisteredTypeByName(string className, string solutionName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(className);
         ArgumentException.ThrowIfNullOrWhiteSpace(solutionName);
-        return _registeredTypes.TryGetValue(solutionName, out Dictionary<string, Type>? index) && index.TryGetValue(className, out Type? type) ? type : null;
+        return Volatile.Read(ref _registeredTypes)?.TryGetValue(solutionName, out Dictionary<string, Type>? index) == true && index.TryGetValue(className, out Type? type) ? type : null;
     }
+
+    private static ConcurrentDictionary<string, T> GetCache<T>(ref ConcurrentDictionary<string, T>? cache) =>
+        Volatile.Read(ref cache) ?? LazyInitializer.EnsureInitialized(ref cache, static () => new ConcurrentDictionary<string, T>(StringComparer.Ordinal));
 
     private const StringComparison _ordIgnore = StringComparison.OrdinalIgnoreCase;
 
     // solutionName -> assemblies
-    private readonly ConcurrentDictionary<string, Assembly[]> _assembliesCache = new(StringComparer.Ordinal);
+    private ConcurrentDictionary<string, Assembly[]>? _assembliesCache;
 
     // solutionName -> (typeName -> Type)
-    private readonly ConcurrentDictionary<string, Dictionary<string, Type>> _solutionTypeIndexCache = new(StringComparer.Ordinal);
+    private ConcurrentDictionary<string, Dictionary<string, Type>>? _solutionTypeIndexCache;
 
     [Pure]
     [RequiresUnreferencedCode("Assembly scanning cannot discover types removed by trimming. Use RegisterTypes and GetRegisteredTypeByName in trimmed applications.")]
@@ -70,11 +75,20 @@ public sealed class TypesUtil : ITypesUtil
         if (solutionName.IsNullOrWhiteSpace())
             throw new ArgumentException("Solution name cannot be null or whitespace.", nameof(solutionName));
 
-        // Explicit assemblies => direct scan, no caching assumptions
         if (assemblies is { Count: > 0 })
-            return GetTypeByNameFromAssemblies(className, assemblies);
+        {
+            // Revisit the caller's current ordering even when individual indexes are warm.
+            foreach (Assembly assembly in assemblies)
+            {
+                Type? match = FindExplicitType(assembly, className);
+                if (match != null)
+                    return match;
+            }
 
-        Dictionary<string, Type> index = _solutionTypeIndexCache.GetOrAdd(
+            return null;
+        }
+
+        Dictionary<string, Type> index = GetCache(ref _solutionTypeIndexCache).GetOrAdd(
             solutionName,
             static (sn, self) => BuildTypeIndex(self.GetSolutionAssembliesCachedArray(sn)),
             this);
@@ -120,8 +134,29 @@ public sealed class TypesUtil : ITypesUtil
         if (solutionName.IsNullOrWhiteSpace())
             throw new ArgumentException("Solution name cannot be null or whitespace.", nameof(solutionName));
 
-        assemblies ??= GetSolutionAssemblies(solutionName);
-        return GetTypeByNameFromAssemblies(className, assemblies);
+        if (assemblies != null)
+        {
+            foreach (Assembly assembly in assemblies)
+            {
+                Type? match = FindType(GetTypesSafely(assembly), className);
+                if (match != null)
+                    return match;
+            }
+        }
+        else
+        {
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (assembly.FullName?.StartsWith(solutionName, StringComparison.Ordinal) != true)
+                    continue;
+
+                Type? match = FindType(GetTypesSafely(assembly), className);
+                if (match != null)
+                    return match;
+            }
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -144,18 +179,9 @@ public sealed class TypesUtil : ITypesUtil
         if (solutionName.IsNullOrWhiteSpace())
             throw new ArgumentException("Solution name cannot be null or whitespace.", nameof(solutionName));
 
-        Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-        var result = new List<Assembly>(assemblies.Length);
-
-        for (var i = 0; i < assemblies.Length; i++)
-        {
-            Assembly asm = assemblies[i];
-            string? fullName = asm.FullName;
-
-            if (fullName != null && fullName.StartsWith(solutionName, StringComparison.Ordinal))
-                result.Add(asm);
-        }
-
+        Assembly[] snapshot = GetSnapshot(solutionName, out int count);
+        var result = new List<Assembly>(count);
+        result.AddRange(new ReadOnlySpan<Assembly>(snapshot, 0, count));
         return result;
     }
 
@@ -164,31 +190,64 @@ public sealed class TypesUtil : ITypesUtil
         if (solutionName.IsNullOrWhiteSpace())
             throw new ArgumentException("Solution name cannot be null or whitespace.", nameof(solutionName));
 
-        return _assembliesCache.GetOrAdd(solutionName, static sn =>
+        return GetCache(ref _assembliesCache).GetOrAdd(solutionName, static sn =>
         {
-            // Compact the private snapshot in place, preserving the assembly order.
-            Assembly[] snapshot = AppDomain.CurrentDomain.GetAssemblies();
-            int count = 0;
-            foreach (Assembly assembly in snapshot)
-            {
-                if (assembly.FullName?.StartsWith(sn, StringComparison.Ordinal) == true)
-                    snapshot[count++] = assembly;
-            }
-
+            Assembly[] snapshot = GetSnapshot(sn, out int count);
             return count == 0 ? Array.Empty<Assembly>() : count == snapshot.Length ? snapshot : snapshot[..count];
         });
     }
 
-    [RequiresUnreferencedCode("Assembly scanning cannot discover types removed by trimming. Use RegisterTypes and GetRegisteredTypeByName in trimmed applications.")]
-    private static Type? GetTypeByNameFromAssemblies(string className, List<Assembly> assemblies)
+    private static Assembly[] GetSnapshot(string solutionName, out int count)
     {
-        for (var i = 0; i < assemblies.Count; i++)
+        // Compact the private snapshot in place, preserving the assembly order.
+        Assembly[] snapshot = AppDomain.CurrentDomain.GetAssemblies();
+        count = 0;
+        foreach (Assembly assembly in snapshot)
         {
-            foreach (Type? type in GetTypesSafely(assemblies[i]))
+            if (assembly.FullName?.StartsWith(solutionName, StringComparison.Ordinal) == true)
+                snapshot[count++] = assembly;
+        }
+
+        return snapshot;
+    }
+
+    private static readonly ConditionalWeakTable<Assembly, Dictionary<string, Type>> _explicitIndexes = new();
+
+    [RequiresUnreferencedCode("Assembly scanning cannot discover types removed by trimming. Use RegisterTypes and GetRegisteredTypeByName in trimmed applications.")]
+    private static Type? FindExplicitType(Assembly assembly, string className)
+    {
+        if (assembly.GetType() != typeof(TypesUtil).Assembly.GetType() || assembly.IsDynamic || System.Reflection.Metadata.MetadataUpdater.IsSupported)
+            return FindType(GetTypesSafely(assembly), className);
+
+        if (!_explicitIndexes.TryGetValue(assembly, out Dictionary<string, Type>? index))
+        {
+            Type[] types;
+            try
             {
-                if (type is not null && string.Equals(type.Name, className, _ordIgnore))
-                    return type;
+                types = assembly.GetTypes();
             }
+            catch (ReflectionTypeLoadException ex)
+            {
+                // Missing dependencies may become available on a later call.
+                return FindType(ex.Types, className);
+            }
+
+            index = new Dictionary<string, Type>(types.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (Type type in types)
+                index.TryAdd(type.Name, type);
+
+            _explicitIndexes.TryAdd(assembly, index);
+        }
+
+        return index.GetValueOrDefault(className);
+    }
+
+    private static Type? FindType(Type?[] types, string className)
+    {
+        foreach (Type? type in types)
+        {
+            if (type is not null && string.Equals(type.Name, className, _ordIgnore))
+                return type;
         }
 
         return null;

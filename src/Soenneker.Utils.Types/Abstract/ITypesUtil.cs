@@ -28,7 +28,8 @@ public interface ITypesUtil
     /// <param name="className">The simple type name to locate.</param>
     /// <param name="solutionName">The solution or assembly name prefix used to scope the search.</param>
     /// <param name="assemblies">
-    /// Optional explicit assemblies to scan. When provided, no solution-level indexing is used.
+    /// A nonempty list is searched in its current order using weakly keyed assembly indexes where possible.
+    /// Dynamic assemblies and incomplete type loads are scanned again on each call.
     /// </param>
     /// <returns>The matching <see cref="Type"/>, or <see langword="null"/> if not found.</returns>
     /// <remarks>
