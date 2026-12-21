@@ -20,11 +20,28 @@ public sealed class TypesUtil : ITypesUtil
         ArgumentNullException.ThrowIfNull(types);
         types.TryGetNonEnumeratedCount(out int capacity);
         var index = new Dictionary<string, Type>(capacity, StringComparer.OrdinalIgnoreCase);
-        foreach (Type type in types)
+        void Add(Type type)
         {
             ArgumentNullException.ThrowIfNull(type);
             index.TryAdd(type.Name, type);
         }
+
+        if (types is Type[] array)
+        {
+            foreach (Type type in array)
+                Add(type);
+        }
+        else if (types is List<Type> list && list.GetType() == typeof(List<Type>))
+        {
+            foreach (Type type in list)
+                Add(type);
+        }
+        else
+        {
+            foreach (Type type in types)
+                Add(type);
+        }
+
         _registeredTypes[solutionName] = index;
     }
 
